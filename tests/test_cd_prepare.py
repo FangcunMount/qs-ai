@@ -3,6 +3,9 @@
 import contextlib
 import hashlib
 import json
+import shlex
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -288,3 +291,112 @@ def test_client_prepare_exports_by_digest_and_records_only_preparation(
     assert "remote deployment" not in phases
     assert "upload retention script" not in phases
     assert not (tmp_path / "deployment-receipt.json").exists()
+
+
+@pytest.mark.parametrize("failure", [None, "changed_bytes", "existing_directory", "missing_digest"])
+def test_transfer_only_seals_verified_archive(tmp_path, monkeypatch, failure):
+    module = load("scripts/cd/deploy.py")
+    env = client_environment(monkeypatch, tmp_path)
+    monkeypatch.setenv("DEPLOY_OPERATION", "transfer")
+    if failure == "missing_digest":
+        monkeypatch.delenv("IMAGE_DIGEST")
+    monkeypatch.setattr(module, "runtime_config", lambda _env: pytest.fail("No runtime config"))
+    revision = env["DEPLOY_SHA"]
+    transfer_id = revision + "-12-1"
+    target = tmp_path / f"incoming-{transfer_id}"
+    partial = target / "image.tar.gz.partial"
+    calls = []
+    raw = json.dumps(image_config(revision), sort_keys=True).encode()
+    image_id = "sha256:" + hashlib.sha256(raw).hexdigest()
+    if failure == "existing_directory":
+        target.mkdir(mode=0o700)
+        (target / "image.tar.gz").write_bytes(b"earlier archive")
+
+    def run(phase, args, **kwargs):
+        calls.append(phase)
+        if phase == "server identity":
+            return "serverA\n"
+        if phase == "image tag":
+            assert args[-2:] == [
+                "registry.test/test/qs-ai@" + env["IMAGE_DIGEST"],
+                f"qs-ai:{revision}",
+            ]
+        elif phase == "image inspect":
+            return json.dumps([inspected_image({"revision": revision, "image_id": image_id})])
+        elif phase == "create private transfer directory":
+            assert shlex.split(args[-1]) == ["mkdir", "-m", "700", f"/opt/qs-ai/{target.name}"]
+            target.mkdir(mode=0o700)
+        elif phase == "transfer image archive":
+            assert "-p" in args and args[-1].endswith(f"/{target.name}/{partial.name}")
+            partial.write_bytes(Path(args[-2]).read_bytes())
+            partial.chmod(0o600)
+            if failure == "changed_bytes":
+                with partial.open("ab") as stream:
+                    stream.write(b"changed")
+        elif phase == "verify transferred image archive":
+            python, isolated, no_cache, stdin, directory, digest, size = shlex.split(args[-1])
+            assert (python, isolated, no_cache, stdin) == ("python3", "-I", "-B", "-")
+            assert directory == f"/opt/qs-ai/{target.name}"
+            return subprocess.run(
+                [sys.executable, "-I", "-B", "-", str(target), digest, size],
+                check=True,
+                capture_output=True,
+                text=True,
+                input=kwargs["input"],
+            ).stdout
+        else:
+            pytest.fail(f"Unexpected phase: {phase}")
+        return ""
+
+    monkeypatch.setattr(module, "run", run)
+    monkeypatch.setattr(module, "pull_image", lambda image, _env: calls.append(image))
+    monkeypatch.setattr(
+        module,
+        "export_image",
+        lambda image, archive, _env: write_image_archive(archive, revision, tags=[image]),
+    )
+
+    receipt_file = tmp_path / "transfer-receipt.json"
+    archive = target / "image.tar.gz"
+    if failure:
+        errors = {
+            "changed_bytes": subprocess.CalledProcessError,
+            "existing_directory": FileExistsError,
+            "missing_digest": ValueError,
+        }
+        with pytest.raises(errors[failure]):
+            module.main()
+        assert not receipt_file.exists()
+        if failure == "existing_directory":
+            assert archive.read_bytes() == b"earlier archive"
+        else:
+            assert not archive.exists()
+        if failure == "changed_bytes":
+            assert partial.is_file()
+    else:
+        module.main()
+        assert not partial.exists()
+        receipt = json.loads(receipt_file.read_bytes())
+        assert receipt == {
+            "version": 1,
+            "status": "transferred",
+            "transfer_id": transfer_id,
+            "revision": revision,
+            "registry_digest": env["IMAGE_DIGEST"],
+            "image_id": image_id,
+            "config_digest": image_id,
+            "deployment_verified": False,
+            "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+            "archive_bytes": archive.stat().st_size,
+        }
+        assert calls == [
+            "server identity",
+            "registry.test/test/qs-ai@" + env["IMAGE_DIGEST"],
+            "image tag",
+            "image inspect",
+            "create private transfer directory",
+            "transfer image archive",
+            "verify transferred image archive",
+        ]
+    assert not (tmp_path / "deployment-receipt.json").exists()
+    assert not (tmp_path / "release-receipt.json").exists()
