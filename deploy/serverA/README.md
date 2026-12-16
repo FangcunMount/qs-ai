@@ -38,6 +38,8 @@ QS_AI_MESSAGING_BINDING 是经审阅的非秘密 JSON。最终事务绑定包含
 
 手动发布入口的 `operation=prepare` 必须给出已构建的 `candidate_digest`，复用已有离线客户端和主机阶段。它不构建镜像、不探测当前数据库、不停止或启动业务服务、不更新 state 指针；只上传 `qs-ai-prepared-*` 制品，不生成 `qs-ai-deployed-*` 标记。服务源码 `revision` 仍须是 main 祖先且该 SHA 的 push CI 成功，生产环境仍只允许从 main 执行工作流。
 
+只转运使用手动 `operation=transfer`，同时填写完整服务源码 `revision` 和已构建的 `candidate_digest`。工作流将 Linux amd64 镜像归档送到 ServerA 的 `/opt/qs-ai/incoming-<SHA>-<run>-<attempt>/` 私有目录。接收端校验长度和 SHA-256 并持久化归档，Actions 仅保存 `qs-ai-transferred-*` 摘要。离线装载、运行配置和业务切换分别使用对应的获批入口。
+
 数据库探针核对 MySQL 版本、当前与目标 Alembic heads；迁移后必须与镜像的全部 heads 完全相同。云实例须支持当前 MySQL 任务实现；CI 版本兼容性另行核验。普通部署在Alembic或停止旧服务前拒绝跨0038/0040及0039中间态；对应自动部署同样受阻。迁移单独执行，不与服务启动绑定；MySQL DDL 失败可能部分完成，须核对实际结构后处置。
 
 迁移或迁移后 schema 检查失败时不切换服务。服务切换失败且 schema 未变化时恢复旧版本；schema 已变化时要求兼容性处理，不自动降级数据库。首次没有旧版本的服务启动失败会停止本次容器。

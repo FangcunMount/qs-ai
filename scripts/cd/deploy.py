@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -13,8 +14,6 @@ import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
-
-from sqlalchemy import URL
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -48,6 +47,8 @@ def required(environment: dict, name: str) -> str:
 
 
 def database_url(environment: dict) -> str:
+    from sqlalchemy import URL
+
     database = environment.get("MYSQL_DATABASE") or environment.get("MYSQL_DBNAME")
     if not database:
         raise ValueError("Missing MYSQL_DATABASE")
@@ -578,18 +579,140 @@ def ssh_transport(env: dict, work: Path):
     return ssh, scp, host, user
 
 
+def package_image(env: dict, work: Path, revision: str) -> tuple[Path, dict]:
+    digest = required(env, "IMAGE_DIGEST")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise ValueError("Invalid image digest")
+    docker_config = work / "docker"
+    docker_config.mkdir()
+    docker_env = {**env, "DOCKER_CONFIG": str(docker_config)}
+    registry = required(env, "ALIYUN_ACR_REGISTRY")
+    namespace = required(env, "ALIYUN_ACR_NAMESPACE")
+    write_registry_auth(docker_config, env)
+    image = f"{registry}/{namespace}/qs-ai@{digest}"
+    pull_image(image, docker_env)
+    alias = f"qs-ai:{revision}"
+    run("image tag", ["docker", "tag", image, alias], env=docker_env)
+    inspected = json.loads(
+        run("image inspect", ["docker", "image", "inspect", alias], env=docker_env)
+    )[0]
+    package = work / "package"
+    package.mkdir()
+    archive = package / "image.tar.gz"
+    export_image(alias, archive, docker_env)
+    validator = release_identity_module()
+    identity = validator.archive_identity(archive, alias, revision)
+    validator.match_image(inspected, identity, revision)
+    with archive.open("rb") as stream:
+        checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+    return package, {
+        "revision": revision,
+        "image_id": inspected["Id"],
+        "image_ref": alias,
+        "image_identity": identity,
+        "digest": digest,
+        "archive_sha256": checksum,
+    }
+
+
+# The receiver runs as the existing SSH user in a new private directory.
+# A failed readback leaves only a partial archive for inspection.
+TRANSFER_READBACK = """\
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+
+directory, expected_sha, expected_bytes = sys.argv[1:]
+target = Path(directory)
+info = target.lstat()
+if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+    raise ValueError("Transfer directory must be private")
+partial = target / "image.tar.gz.partial"
+with os.fdopen(os.open(partial, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+    info = os.fstat(stream.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("Transfer file must be private")
+    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if info.st_size != int(expected_bytes) or digest != expected_sha:
+        raise ValueError("Transfer archive readback mismatch")
+    os.fsync(stream.fileno())
+os.link(partial, target / "image.tar.gz", follow_symlinks=False)
+partial.unlink()
+for directory in (target, target.parent):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+print(json.dumps({"archive_sha256": digest, "archive_bytes": info.st_size}))
+"""
+
+
+def transfer_archive(
+    ssh: list[str],
+    scp: list[str],
+    host: str,
+    user: str,
+    release_id: str,
+    package: Path,
+    manifest: dict,
+) -> None:
+    archive = package / "image.tar.gz"
+    target = f"/opt/qs-ai/incoming-{release_id}"
+    run("create private transfer directory", [*ssh, shlex.join(["mkdir", "-m", "700", target])])
+    run(
+        "transfer image archive",
+        [*scp, "-p", str(archive), f"{user}@{host}:{target}/image.tar.gz.partial"],
+    )
+    expected = {
+        "archive_sha256": manifest["archive_sha256"],
+        "archive_bytes": archive.stat().st_size,
+    }
+    command = shlex.join(
+        [
+            "python3",
+            "-I",
+            "-B",
+            "-",
+            target,
+            expected["archive_sha256"],
+            str(expected["archive_bytes"]),
+        ]
+    )
+    readback = json.loads(
+        run("verify transferred image archive", [*ssh, command], input=TRANSFER_READBACK)
+    )
+    if readback != expected:
+        raise RuntimeError("Transfer archive receipt does not match the exported bytes")
+    receipt = {
+        "version": 1,
+        "status": "transferred",
+        "transfer_id": release_id,
+        "revision": manifest["revision"],
+        "registry_digest": manifest["digest"],
+        "image_id": manifest["image_id"],
+        "config_digest": manifest["image_identity"]["config_sha256"],
+        "deployment_verified": False,
+        **expected,
+    }
+    Path("transfer-receipt.json").write_text(json.dumps(receipt, sort_keys=True) + "\n")
+
+
 def main() -> None:
     os.umask(0o077)
     env = dict(os.environ)
     action = env.get("DEPLOY_OPERATION", "deploy")
-    if action not in ("deploy", "rollback", "prepare"):
+    if action not in ("deploy", "rollback", "prepare", "transfer"):
         raise ValueError("Invalid operation")
     config = runtime_config(env) if action in ("deploy", "prepare") else None
     revision = required(env, "DEPLOY_SHA")
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("Invalid commit")
     run_id, attempt = required(env, "GITHUB_RUN_ID"), required(env, "GITHUB_RUN_ATTEMPT")
-    if not run_id.isdigit() or not attempt.isdigit():
+    if not all(re.fullmatch(r"[0-9]+", part) for part in (run_id, attempt)):
         raise ValueError("Invalid run identifier")
     release_id = f"{revision}-{run_id}-{attempt}"
     with tempfile.TemporaryDirectory(prefix="qs-ai-", dir=env.get("RUNNER_TEMP")) as temporary:
@@ -597,6 +720,10 @@ def main() -> None:
         ssh, scp, host, user = ssh_transport(env, work)
         if run("server identity", [*ssh, "hostname -s"]).strip().lower() != "servera":
             raise RuntimeError("SSH target is not serverA")
+        if action == "transfer":
+            package, manifest = package_image(env, work, revision)
+            transfer_archive(ssh, scp, host, user, release_id, package, manifest)
+            return
         remote_script = f"/tmp/qs-ai-deploy-{run_id}-{attempt}.py"
         run(
             "upload deployment script",
@@ -617,46 +744,14 @@ def main() -> None:
                 print(remote_operation("rollback", ssh, remote_script, ["rollback"], env), end="")
                 record_deployment(ssh)
                 return
-            docker_config = work / "docker"
-            docker_config.mkdir()
-            docker_env = {**env, "DOCKER_CONFIG": str(docker_config)}
-            registry = required(env, "ALIYUN_ACR_REGISTRY")
-            namespace = required(env, "ALIYUN_ACR_NAMESPACE")
-            digest = required(env, "IMAGE_DIGEST")
-            if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
-                raise ValueError("Invalid image digest")
-            write_registry_auth(docker_config, env)
-            image = f"{registry}/{namespace}/qs-ai@{digest}"
-            pull_image(image, docker_env)
-            alias = f"qs-ai:{revision}"
-            run("image tag", ["docker", "tag", image, alias], env=docker_env)
-            inspected = json.loads(
-                run("image inspect", ["docker", "image", "inspect", alias], env=docker_env)
-            )[0]
-            package = work / "package"
-            package.mkdir()
-            archive = package / "image.tar.gz"
-            export_image(alias, archive, docker_env)
-            validator = release_identity_module()
-            identity = validator.archive_identity(archive, alias, revision)
-            validator.match_image(inspected, identity, revision)
-            checksum = hashlib.sha256()
-            with archive.open("rb") as stream:
-                for block in iter(lambda: stream.read(1024 * 1024), b""):
-                    checksum.update(block)
-            manifest = {
-                "schema_policy": "require-existing",
-                "revision": revision,
-                "image_id": inspected["Id"],
-                "image_ref": alias,
-                "image_identity": identity,
-                "digest": digest,
-                "archive_sha256": checksum.hexdigest(),
-                "messaging_binding_sha256": messaging_binding_digest(config),
-            }
+            package, manifest = package_image(env, work, revision)
+            manifest.update(
+                schema_policy="require-existing",
+                messaging_binding_sha256=messaging_binding_digest(config),
+            )
             (package / "manifest.json").write_text(json.dumps(manifest))
             (package / "runtime.json").write_text(json.dumps(config))
-            (package / "image.env").write_text(f"QS_AI_IMAGE={alias}\n")
+            (package / "image.env").write_text(f"QS_AI_IMAGE={manifest['image_ref']}\n")
             shutil.copy(ROOT / "deploy/serverA/compose.yaml", package)
             target = f"/opt/qs-ai/releases/{release_id}"
             run(

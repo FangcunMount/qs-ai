@@ -10,6 +10,8 @@
 
 YAML 禁止 database_url 和模型凭据。数据库 URL、供应商凭据由环境/受控 Secret 注入；MQ 私钥和 TLS 通过只读文件挂载。连接池、并发、租约、MQ、地址、模型部署目录与额度默认值/硬上限为重启生效配置；Prompt、Profile、评测套件、发布与组织额度是有版本的业务数据，不能在此代替。
 
+部署工作流的 `transfer` 模式只接收已构建镜像身份、ACR 和 SSH 配置。ServerA 的运行配置仍在离线装载及采用阶段单独绑定。
+
 ## 常驻入口前置条件
 
 唯一常驻入口为 `uv run python -m qs_ai.bootstrap.server`。必须同时准备数据库 exact Alembic heads、有效 TLS、QS 授权/正文读取地址及显式 MQ 配置。默认 messaging 关闭，直接使用默认值启动 server 会拒绝；本地 Compose 仅提供 MySQL，不能单独组成完整服务。
